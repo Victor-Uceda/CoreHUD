@@ -1,8 +1,7 @@
-//! Interfaz moderna oscura sin barra blanca del SO:
-//! - Barra superior oscura propia con botones vectoriales: minimizar, maximizar/restaurar y cerrar.
-//! - Arrastrar ventana desde la barra o el fondo; redimensionar desde la esquina inferior derecha.
-//! - Tipografía Segoe UI (Windows) / Sans (Linux), tarjetas con barras de progreso y gráfica viva.
-//! - Mínimo consumo: 100% CPU (0 GPU), 1 s visible / 5 s minimizada, sin redibujar si nada cambió.
+//! Interfaz minimalista oscura sin barra del SO:
+//! - Controles discretos (`─ □ ×`) en la esquina superior derecha; arrastre nativo multi-DPI en Windows.
+//! - Bucle de eventos resistente a ocultar en bandeja (`app::wait_for`) y sin re-entradas de `RefCell`.
+//! - Mínimo consumo: 100% CPU (0 GPU), 1 s visible / 5 s minimizada, 0 polling de bandeja.
 
 mod bandeja;
 mod dibujo;
@@ -33,6 +32,7 @@ use dibujo::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModoArrastre {
     Ninguno,
+    #[cfg(not(windows))]
     Mover {
         offset_x: i32,
         offset_y: i32,
@@ -45,9 +45,24 @@ enum ModoArrastre {
     },
 }
 
+enum OperacionVentana {
+    Ninguna,
+    Ocultar,
+    Mostrar {
+        encima: bool,
+    },
+    Redimensionar {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        encima: bool,
+    },
+    Cerrar,
+}
+
 struct EstadoUi {
     ventana: Window,
-    lienzo: Frame,
     vista: Rc<RefCell<VistaDatos>>,
     sensores: MonitorSensores,
     bandeja: Bandeja,
@@ -55,7 +70,7 @@ struct EstadoUi {
     bateria_cache: InfoBateria,
     tiene_bateria_cache: bool,
     ultimo_tooltip: String,
-    // Caché por valor redondeado (evita format! y redraw cuando nada visible cambió).
+    // Caché por valor redondeado (evita format! cuando nada visible cambió).
     ultimo_ghz_100: Option<i32>,
     ultimo_uso_int: Option<i32>,
     ultima_temp_int: Option<Option<i32>>,
@@ -68,10 +83,10 @@ struct EstadoUi {
 }
 
 impl EstadoUi {
-    fn tick(&mut self) -> f64 {
-        self.procesar_bandeja();
+    fn tick(&mut self) -> (f64, bool, OperacionVentana) {
+        let op_bandeja = self.recoger_operacion_bandeja();
         if self.cerrando {
-            return INTERVALO_VISIBLE_SEG;
+            return (INTERVALO_VISIBLE_SEG, false, op_bandeja);
         }
 
         let oculta = !self.ventana.shown() || !self.ventana.visible();
@@ -93,12 +108,10 @@ impl EstadoUi {
         let bateria = self.bateria_cache;
 
         let mut cambio_visual = false;
-        {
-            let mut v = self.vista.borrow_mut();
+        if let Ok(mut v) = self.vista.try_borrow_mut() {
             v.historial.agregar(ghz);
 
             if !oculta {
-                // La gráfica siempre avanza 1 punto por segundo al estar visible.
                 cambio_visual = true;
 
                 let ghz_100 = (ghz * 100.0).round() as i32;
@@ -159,20 +172,17 @@ impl EstadoUi {
             }
         }
 
-        if cambio_visual {
-            self.lienzo.redraw();
-        }
-
         // Actualiza el tooltip de bandeja solo cuando la ventana está oculta (evita IPC con Explorer).
         if oculta {
             self.actualizar_tooltip(ghz, uso_cpu, temp_c, ram);
         }
 
-        if oculta {
+        let siguiente = if oculta {
             INTERVALO_OCULTO_SEG
         } else {
             INTERVALO_VISIBLE_SEG
-        }
+        };
+        (siguiente, cambio_visual, op_bandeja)
     }
 
     fn actualizar_tooltip(&mut self, ghz: f64, uso_cpu: f64, temp_c: Option<f64>, ram: InfoRam) {
@@ -195,18 +205,31 @@ impl EstadoUi {
         }
     }
 
-    fn procesar_bandeja(&mut self) {
+    fn recoger_operacion_bandeja(&mut self) -> OperacionVentana {
         self.acciones_buf.clear();
         self.bandeja.recoger_acciones(&mut self.acciones_buf);
 
+        let mut op = OperacionVentana::Ninguna;
         for i in 0..self.acciones_buf.len() {
             match self.acciones_buf[i] {
-                AccionBandeja::Mostrar => self.mostrar_ventana(),
+                AccionBandeja::Mostrar => {
+                    let max = self
+                        .vista
+                        .try_borrow()
+                        .map(|v| v.maximizada)
+                        .unwrap_or(false);
+                    op = OperacionVentana::Mostrar { encima: !max };
+                }
                 AccionBandeja::AlternarVisible => {
                     if self.ventana.shown() && self.ventana.visible() {
-                        self.minimizar_ventana();
+                        op = OperacionVentana::Ocultar;
                     } else {
-                        self.mostrar_ventana();
+                        let max = self
+                            .vista
+                            .try_borrow()
+                            .map(|v| v.maximizada)
+                            .unwrap_or(false);
+                        op = OperacionVentana::Mostrar { encima: !max };
                     }
                 }
                 AccionBandeja::AlternarAutoarranque => {
@@ -220,58 +243,175 @@ impl EstadoUi {
                 }
                 AccionBandeja::ReiniciarComoAdmin => {
                     if sistema::relanzar_como_administrador() {
-                        self.cerrar();
-                        return;
+                        return self.marcar_cerrar();
                     }
                 }
                 AccionBandeja::Salir => {
-                    self.cerrar();
-                    return;
+                    return self.marcar_cerrar();
                 }
+            }
+        }
+        op
+    }
+
+    fn preparar_alternar_maximizar(&mut self) -> OperacionVentana {
+        let ya_max = self
+            .vista
+            .try_borrow()
+            .map(|v| v.maximizada)
+            .unwrap_or(false);
+        if ya_max {
+            let (x, y, w, h) = self.rect_normal;
+            if let Ok(mut v) = self.vista.try_borrow_mut() {
+                v.maximizada = false;
+            }
+            OperacionVentana::Redimensionar {
+                x,
+                y,
+                w: w.max(ANCHO_MINIMO),
+                h: h.max(ALTO_MINIMO),
+                encima: true,
+            }
+        } else {
+            let cur_w = self.ventana.w().max(ANCHO_MINIMO);
+            let cur_h = self.ventana.h().max(ALTO_MINIMO);
+            self.rect_normal = (self.ventana.x(), self.ventana.y(), cur_w, cur_h);
+            let pantalla =
+                app::screen_num(self.ventana.x() + cur_w / 2, self.ventana.y() + cur_h / 2);
+            let (wx, wy, ww, wh) = app::screen_work_area(pantalla);
+            if let Ok(mut v) = self.vista.try_borrow_mut() {
+                v.maximizada = true;
+            }
+            OperacionVentana::Redimensionar {
+                x: wx,
+                y: wy,
+                w: ww.max(ANCHO_MINIMO),
+                h: wh.max(ALTO_MINIMO),
+                encima: false,
             }
         }
     }
 
-    fn minimizar_ventana(&mut self) {
-        self.ventana.hide();
-    }
-
-    fn mostrar_ventana(&mut self) {
-        self.ventana.show();
-        self.lienzo.redraw();
-    }
-
-    fn alternar_maximizar(&mut self) {
-        let ya_max = self.vista.borrow().maximizada;
-        if ya_max {
-            let (x, y, w, h) = self.rect_normal;
-            self.vista.borrow_mut().maximizada = false;
-            self.ventana.resize(x, y, w, h);
-            poner_siempre_encima(&self.ventana, true);
-        } else {
-            self.rect_normal = (
-                self.ventana.x(),
-                self.ventana.y(),
-                self.ventana.w(),
-                self.ventana.h(),
-            );
-            let pantalla = app::screen_num(
-                self.ventana.x() + self.ventana.w() / 2,
-                self.ventana.y() + self.ventana.h() / 2,
-            );
-            let (wx, wy, ww, wh) = app::screen_work_area(pantalla);
-            self.vista.borrow_mut().maximizada = true;
-            poner_siempre_encima(&self.ventana, false);
-            self.ventana.resize(wx, wy, ww, wh);
-        }
-        self.lienzo.redraw();
-    }
-
-    fn cerrar(&mut self) {
+    fn marcar_cerrar(&mut self) -> OperacionVentana {
         self.cerrando = true;
         self.bandeja.ocultar();
-        self.ventana.hide();
-        app::quit();
+        OperacionVentana::Cerrar
+    }
+}
+
+/// Ejecuta mutaciones de ventana **fuera** del préstamo mutable de `EstadoUi`
+/// para evitar pánicos por re-entrada cuando Windows despacha mensajes sincrónicos.
+fn aplicar_operacion_ventana(ventana: &mut Window, lienzo: &mut Frame, op: OperacionVentana) {
+    match op {
+        OperacionVentana::Ninguna => {}
+        OperacionVentana::Ocultar => {
+            ventana.hide();
+        }
+        OperacionVentana::Mostrar { encima } => {
+            ventana.show();
+            asegurar_geometria_valida(ventana, lienzo);
+            poner_siempre_encima(ventana, encima);
+            lienzo.redraw();
+        }
+        OperacionVentana::Redimensionar { x, y, w, h, encima } => {
+            poner_siempre_encima(ventana, encima);
+            ventana.resize(x, y, w, h);
+            asegurar_geometria_valida(ventana, lienzo);
+            lienzo.redraw();
+        }
+        OperacionVentana::Cerrar => {
+            ventana.hide();
+            app::program_should_quit(true);
+            app::awake();
+        }
+    }
+}
+
+/// Protege contra tamaños colapsados, recorte por cambio de DPI entre monitores
+/// y desincronización del lienzo respecto al `HWND` físico.
+fn asegurar_geometria_valida(ventana: &mut Window, lienzo: &mut Frame) {
+    if !ventana.shown() || !ventana.visible() {
+        return;
+    }
+
+    let vw = ventana.w();
+    let vh = ventana.h();
+    if vw < ANCHO_MINIMO || vh < ALTO_MINIMO {
+        ventana.set_size(vw.max(ANCHO_MINIMO), vh.max(ALTO_MINIMO));
+    }
+
+    #[cfg(windows)]
+    sincronizar_hwnd_dpi(ventana);
+
+    let nw = ventana.w();
+    let nh = ventana.h();
+    if lienzo.x() != 0 || lienzo.y() != 0 || lienzo.w() != nw || lienzo.h() != nh {
+        lienzo.resize(0, 0, nw, nh);
+    }
+}
+
+/// En Windows, una ventana sin bordes (`WS_POPUP`) puede cambiar de escala FLTK al pasar a
+/// un monitor con otro DPI sin que su `HWND` físico se redimensione, recortando el contenido.
+/// Esta función alinea el tamaño físico del `HWND` con `(w, h) * screen_scale`.
+#[cfg(windows)]
+fn sincronizar_hwnd_dpi(ventana: &mut Window) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    };
+
+    let escala = app::screen_scale(ventana.screen_num());
+    if !escala.is_finite() || escala <= 0.1 {
+        return;
+    }
+
+    let esperado_w = ((ventana.w() as f32) * escala).round() as i32;
+    let esperado_h = ((ventana.h() as f32) * escala).round() as i32;
+    if esperado_w <= 0 || esperado_h <= 0 {
+        return;
+    }
+
+    let hwnd = ventana.raw_handle() as _;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `ventana` está visible y `raw_handle()` devuelve su `HWND` válido.
+    let ok = unsafe { GetClientRect(hwnd, &mut rect) != 0 };
+    if !ok {
+        return;
+    }
+    let fis_w = rect.right - rect.left;
+    let fis_h = rect.bottom - rect.top;
+    if (fis_w - esperado_w).abs() > 2 || (fis_h - esperado_h).abs() > 2 {
+        // SAFETY: Redimensiona solo el tamaño físico del `HWND` sin cambiar posición ni foco.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                esperado_w,
+                esperado_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn iniciar_arrastre_nativo(ventana: &Window, hit_test: u32) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCLBUTTONDOWN};
+    let hwnd = ventana.raw_handle() as _;
+    // SAFETY: `ventana` está creada y visible, por lo que `raw_handle()` devuelve su `HWND` válido.
+    // Llamar esto sin préstamos activos de `RefCell` permite a DWM gestionar el arrastre y
+    // los cambios de DPI multi-monitor de forma completamente nativa.
+    unsafe {
+        ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit_test as usize, 0);
     }
 }
 
@@ -316,7 +456,7 @@ fn configurar_fuentes() {
 }
 
 pub fn ejecutar() {
-    let aplicacion = app::App::default();
+    let _aplicacion = app::App::default();
     configurar_fuentes();
 
     let mut ventana = Window::default()
@@ -343,8 +483,9 @@ pub fn ejecutar() {
     )));
     let vista_draw = Rc::clone(&vista);
     lienzo.draw(move |f| {
-        let v = vista_draw.borrow();
-        dibujar_todo(f.w(), f.h(), &v);
+        if let Ok(v) = vista_draw.try_borrow() {
+            dibujar_todo(f.w(), f.h(), &v);
+        }
     });
 
     let bandeja = Bandeja::crear(sistema::autoarranque_activado());
@@ -352,7 +493,6 @@ pub fn ejecutar() {
 
     let estado = Rc::new(RefCell::new(EstadoUi {
         ventana: ventana.clone(),
-        lienzo: lienzo.clone(),
         vista: Rc::clone(&vista),
         sensores,
         bandeja,
@@ -370,9 +510,12 @@ pub fn ejecutar() {
         cerrando: false,
     }));
 
-    // Eventos de ratón: botones de barra, doble clic para maximizar, arrastre y redimensionar.
+    // Eventos de ratón: controles discretos, doble clic para maximizar y arrastre/redimensionado.
     let estado_ev = Rc::clone(&estado);
+    let mut win_ev = ventana.clone();
+    let mut lienzo_ev = lienzo.clone();
     let mut modo_arrastre = ModoArrastre::Ninguno;
+
     lienzo.handle(move |f, ev| {
         let mx = app::event_x();
         let my = app::event_y();
@@ -384,24 +527,24 @@ pub fn ejecutar() {
             Event::Move => {
                 let nuevo_hover = detectar_boton_barra(mx, my, w);
                 let mut cambio = false;
-                {
-                    let mut st = estado_ev.borrow_mut();
-                    let es_esquina = {
-                        let mut v = st.vista.borrow_mut();
+                let mut cursor = Cursor::Default;
+                if let Ok(st) = estado_ev.try_borrow() {
+                    if let Ok(mut v) = st.vista.try_borrow_mut() {
                         if v.hover_boton != nuevo_hover {
                             v.hover_boton = nuevo_hover;
                             cambio = true;
                         }
-                        esta_en_esquina_redimension(mx, my, w, h, v.maximizada)
-                    };
-                    st.ventana.set_cursor(if es_esquina {
-                        Cursor::NWSE
-                    } else if nuevo_hover != BotonBarra::Ninguno {
-                        Cursor::Hand
-                    } else {
-                        Cursor::Default
-                    });
+                        let es_esquina = esta_en_esquina_redimension(mx, my, w, h, v.maximizada);
+                        cursor = if es_esquina {
+                            Cursor::NWSE
+                        } else if nuevo_hover != BotonBarra::Ninguno {
+                            Cursor::Hand
+                        } else {
+                            Cursor::Default
+                        };
+                    }
                 }
+                win_ev.set_cursor(cursor);
                 if cambio {
                     f.redraw();
                 }
@@ -409,17 +552,15 @@ pub fn ejecutar() {
             }
             Event::Leave => {
                 let mut cambio = false;
-                {
-                    let mut st = estado_ev.borrow_mut();
-                    {
-                        let mut v = st.vista.borrow_mut();
+                if let Ok(st) = estado_ev.try_borrow() {
+                    if let Ok(mut v) = st.vista.try_borrow_mut() {
                         if v.hover_boton != BotonBarra::Ninguno {
                             v.hover_boton = BotonBarra::Ninguno;
                             cambio = true;
                         }
                     }
-                    st.ventana.set_cursor(Cursor::Default);
                 }
+                win_ev.set_cursor(Cursor::Default);
                 if cambio {
                     f.redraw();
                 }
@@ -432,53 +573,81 @@ pub fn ejecutar() {
                 let boton = detectar_boton_barra(mx, my, w);
                 match boton {
                     BotonBarra::Minimizar => {
-                        estado_ev.borrow_mut().minimizar_ventana();
+                        aplicar_operacion_ventana(
+                            &mut win_ev,
+                            &mut lienzo_ev,
+                            OperacionVentana::Ocultar,
+                        );
                         return true;
                     }
                     BotonBarra::Maximizar => {
-                        estado_ev.borrow_mut().alternar_maximizar();
+                        let op = estado_ev
+                            .try_borrow_mut()
+                            .map(|mut st| st.preparar_alternar_maximizar())
+                            .unwrap_or(OperacionVentana::Ninguna);
+                        aplicar_operacion_ventana(&mut win_ev, &mut lienzo_ev, op);
                         return true;
                     }
                     BotonBarra::Cerrar => {
-                        estado_ev.borrow_mut().cerrar();
+                        let op = estado_ev
+                            .try_borrow_mut()
+                            .map(|mut st| st.marcar_cerrar())
+                            .unwrap_or(OperacionVentana::Cerrar);
+                        aplicar_operacion_ventana(&mut win_ev, &mut lienzo_ev, op);
                         return true;
                     }
                     BotonBarra::Ninguno => {}
                 }
 
-                // Doble clic en la barra superior alterna maximizar/restaurar
+                // Doble clic en la franja superior alterna maximizar/restaurar
                 if my <= ALTO_BARRA_TITULO && app::event_clicks() {
-                    estado_ev.borrow_mut().alternar_maximizar();
+                    let op = estado_ev
+                        .try_borrow_mut()
+                        .map(|mut st| st.preparar_alternar_maximizar())
+                        .unwrap_or(OperacionVentana::Ninguna);
+                    aplicar_operacion_ventana(&mut win_ev, &mut lienzo_ev, op);
                     return true;
                 }
 
-                let (maximizada, win_x, win_y) = {
-                    let st = estado_ev.borrow();
-                    let m = st.vista.borrow().maximizada;
-                    (m, st.ventana.x(), st.ventana.y())
-                };
+                let maximizada = estado_ev
+                    .try_borrow()
+                    .ok()
+                    .and_then(|st| st.vista.try_borrow().ok().map(|v| v.maximizada))
+                    .unwrap_or(false);
 
                 if esta_en_esquina_redimension(mx, my, w, h, maximizada) {
                     modo_arrastre = ModoArrastre::Redimensionar {
                         inicio_x: app::event_x_root(),
                         inicio_y: app::event_y_root(),
-                        inicio_w: w,
-                        inicio_h: h,
+                        inicio_w: w.max(ANCHO_MINIMO),
+                        inicio_h: h.max(ALTO_MINIMO),
                     };
                 } else if !maximizada {
-                    modo_arrastre = ModoArrastre::Mover {
-                        offset_x: app::event_x_root() - win_x,
-                        offset_y: app::event_y_root() - win_y,
-                    };
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::HTCAPTION;
+                        iniciar_arrastre_nativo(&win_ev, HTCAPTION);
+                        asegurar_geometria_valida(&mut win_ev, &mut lienzo_ev);
+                        lienzo_ev.redraw();
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let (win_x, win_y) = (win_ev.x(), win_ev.y());
+                        modo_arrastre = ModoArrastre::Mover {
+                            offset_x: app::event_x_root() - win_x,
+                            offset_y: app::event_y_root() - win_y,
+                        };
+                    }
                 }
                 true
             }
             Event::Drag => {
                 match modo_arrastre {
+                    #[cfg(not(windows))]
                     ModoArrastre::Mover { offset_x, offset_y } => {
                         let nx = app::event_x_root() - offset_x;
                         let ny = app::event_y_root() - offset_y;
-                        estado_ev.borrow_mut().ventana.set_pos(nx, ny);
+                        win_ev.set_pos(nx, ny);
                     }
                     ModoArrastre::Redimensionar {
                         inicio_x,
@@ -488,9 +657,9 @@ pub fn ejecutar() {
                     } => {
                         let nw = (inicio_w + (app::event_x_root() - inicio_x)).max(ANCHO_MINIMO);
                         let nh = (inicio_h + (app::event_y_root() - inicio_y)).max(ALTO_MINIMO);
-                        let mut st = estado_ev.borrow_mut();
-                        let (vx, vy) = (st.ventana.x(), st.ventana.y());
-                        st.ventana.resize(vx, vy, nw, nh);
+                        let (vx, vy) = (win_ev.x(), win_ev.y());
+                        win_ev.resize(vx, vy, nw, nh);
+                        asegurar_geometria_valida(&mut win_ev, &mut lienzo_ev);
                     }
                     ModoArrastre::Ninguno => {}
                 }
@@ -506,35 +675,75 @@ pub fn ejecutar() {
 
     // Alt+F4 o cierre del sistema: termina la app limpiamente.
     let estado_cerrar = Rc::clone(&estado);
+    let mut win_cerrar = ventana.clone();
+    let mut lienzo_cerrar = lienzo.clone();
     ventana.set_callback(move |_| {
-        if let Ok(mut st) = estado_cerrar.try_borrow_mut() {
-            st.cerrar();
-        } else {
-            app::quit();
-        }
+        let op = estado_cerrar
+            .try_borrow_mut()
+            .map(|mut st| st.marcar_cerrar())
+            .unwrap_or(OperacionVentana::Cerrar);
+        aplicar_operacion_ventana(&mut win_cerrar, &mut lienzo_cerrar, op);
     });
 
     // Primera lectura inmediata
-    let intervalo_inicial = estado.borrow_mut().tick();
+    let mut win_loop = ventana.clone();
+    let mut lienzo_loop = lienzo.clone();
+    let intervalo_inicial = {
+        let (sig, redibujar, op) = estado.try_borrow_mut().map(|mut st| st.tick()).unwrap_or((
+            INTERVALO_VISIBLE_SEG,
+            false,
+            OperacionVentana::Ninguna,
+        ));
+        aplicar_operacion_ventana(&mut win_loop, &mut lienzo_loop, op);
+        if redibujar {
+            asegurar_geometria_valida(&mut win_loop, &mut lienzo_loop);
+            lienzo_loop.redraw();
+        }
+        sig
+    };
 
     // Timer adaptativo: 1 s visible, 5 s minimizada/oculta.
     let estado_tick = Rc::clone(&estado);
+    let mut win_tick = ventana.clone();
+    let mut lienzo_tick = lienzo.clone();
     app::add_timeout3(intervalo_inicial, move |handle| {
-        let mut st = estado_tick.borrow_mut();
-        let siguiente = st.tick();
-        if !st.cerrando {
-            app::repeat_timeout3(siguiente, handle);
+        let resultado = estado_tick.try_borrow_mut().map(|mut st| {
+            let res = st.tick();
+            (res, st.cerrando)
+        });
+        match resultado {
+            Ok(((siguiente, redibujar, op), cerrando)) => {
+                aplicar_operacion_ventana(&mut win_tick, &mut lienzo_tick, op);
+                if redibujar {
+                    asegurar_geometria_valida(&mut win_tick, &mut lienzo_tick);
+                    lienzo_tick.redraw();
+                }
+                if !cerrando {
+                    app::repeat_timeout3(siguiente, handle);
+                }
+            }
+            Err(_) => {
+                // Si el estado está prestado en un evento re-entrante, reintentar en el siguiente tick.
+                app::repeat_timeout3(INTERVALO_VISIBLE_SEG, handle);
+            }
         }
     });
 
-    // Bucle guiado por eventos (0 polling): `app::awake()` despierta al instante
-    // cuando llega un clic o menú desde la bandeja del sistema.
-    while aplicacion.wait() {
-        if let Ok(mut st) = estado.try_borrow_mut() {
-            st.procesar_bandeja();
-            if st.cerrando {
-                break;
-            }
+    // Bucle guiado por eventos con `app::wait_for`: NO termina cuando se oculta la ventana
+    // a la bandeja (a diferencia de `App::wait()`/`App::run()`), y duerme a 0% CPU hasta
+    // que llega un timer, un evento de ventana o `app::awake()` desde la bandeja.
+    loop {
+        let _ = app::wait_for(10.0);
+        let (op, cerrando) = estado
+            .try_borrow_mut()
+            .map(|mut st| {
+                let op = st.recoger_operacion_bandeja();
+                (op, st.cerrando)
+            })
+            .unwrap_or((OperacionVentana::Ninguna, false));
+        aplicar_operacion_ventana(&mut win_loop, &mut lienzo_loop, op);
+        if cerrando || app::should_program_quit() {
+            break;
         }
     }
 }

@@ -102,6 +102,11 @@ pub fn esta_en_esquina_redimension(mx: i32, my: i32, w: i32, h: i32, maximizada:
 }
 
 pub fn dibujar_todo(w: i32, h: i32, v: &VistaDatos) {
+    if w < 20 || h < 20 {
+        return;
+    }
+    draw::push_clip(0, 0, w, h);
+
     // 1) Fondo neutro plano y borde exterior de 1 px
     draw::draw_rect_fill(0, 0, w, h, Color::from_hex(COLOR_FONDO));
     draw::set_draw_color(Color::from_hex(COLOR_BORDE_VENTANA));
@@ -110,7 +115,7 @@ pub fn dibujar_todo(w: i32, h: i32, v: &VistaDatos) {
     // 2) Controles discretos en esquina superior derecha (sin barra de título)
     dibujar_controles_ventana(w, v);
 
-    let ancho_util = w - MARGEN * 2;
+    let ancho_util = (w - MARGEN * 2).max(20);
     let compacto = w < ANCHO_UMBRAL_COMPACTO;
 
     // 3) Encabezado principal: GHz a la izquierda y CPU % a la derecha sobre la misma línea base
@@ -148,12 +153,14 @@ pub fn dibujar_todo(w: i32, h: i32, v: &VistaDatos) {
     } else {
         ALTO_CELDA_METRICA + 6
     };
-    let y_metricas = h - alto_bloque_metricas;
     let y_grafica = base_hero + 10;
-    let alto_grafica = (y_metricas - y_grafica - 8).max(38);
+    let y_metricas = (h - alto_bloque_metricas).max(y_grafica + 8);
+    let alto_grafica = y_metricas - y_grafica - 8;
 
-    v.historial
-        .dibujar(MARGEN, y_grafica, ancho_util, alto_grafica);
+    if alto_grafica >= 38 {
+        v.historial
+            .dibujar(MARGEN, y_grafica, ancho_util, alto_grafica);
+    }
 
     // 5) Banda de métricas inferiores ordenadas con separadores finos de 1 px
     draw::set_draw_color(Color::from_hex(COLOR_SEPARADOR));
@@ -285,6 +292,8 @@ pub fn dibujar_todo(w: i32, h: i32, v: &VistaDatos) {
         draw::draw_line(w - 8, h - 3, w - 3, h - 8);
         draw::draw_line(w - 5, h - 3, w - 3, h - 5);
     }
+
+    draw::pop_clip();
 }
 
 fn dibujar_controles_ventana(w: i32, v: &VistaDatos) {
