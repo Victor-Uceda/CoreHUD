@@ -5,6 +5,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey)
 
 Widget flotante minimalista y multiplataforma (**Windows** y **Linux**) escrito en **Rust**, diseñado para monitorear en tiempo real la frecuencia, carga, temperatura, memoria y batería del equipo con **consumo prácticamente nulo** de CPU, GPU y RAM.
+<img width="562" height="404" alt="image" src="https://github.com/user-attachments/assets/fc3fbd4f-4e29-4b3b-8aba-01dd802e66ed" />
 
 ---
 
