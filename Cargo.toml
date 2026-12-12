@@ -1,0 +1,38 @@
+[package]
+name = "monitor-cpu"
+version = "2.0.0"
+edition = "2021"
+description = "Widget ligero multiplataforma (Windows/Linux) para monitorear GHz, % CPU, temperatura, RAM y bateria"
+
+[[bin]]
+name = "MonitorCpu"
+path = "src/main.rs"
+
+[dependencies]
+fltk = { version = "1.5", features = ["fltk-bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+ksni = "0.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

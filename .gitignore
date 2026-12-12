@@ -1,2 +1,4 @@
-# Generado por compilar.bat, no se versiona.
-MonitorCpu.exe
+/target
+Cargo.lock
+*.exe
+*.pdb
