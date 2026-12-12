@@ -350,23 +350,31 @@ fn asegurar_geometria_valida(ventana: &mut Window, lienzo: &mut Frame) {
     }
 }
 
-/// En Windows, una ventana sin bordes (`WS_POPUP`) puede cambiar de escala FLTK al pasar a
-/// un monitor con otro DPI sin que su `HWND` físico se redimensione, recortando el contenido.
-/// Esta función alinea el tamaño físico del `HWND` con `(w, h) * screen_scale`.
+/// En Windows, una ventana sin bordes (`WS_POPUP`) en FLTK puede cambiar de escala al pasar
+/// a otro monitor sin que `WM_DPICHANGED` se aplique ni que `Fl_Double_Window::resize()`
+/// destruya su backbuffer offscreen (`other_xid`), recortando el 25% derecho e inferior.
+/// Esta función detecta cualquier cambio de escala o desfase del `HWND` físico y fuerza la
+/// recreación limpia del backbuffer y del tamaño físico del `HWND`.
 #[cfg(windows)]
 fn sincronizar_hwnd_dpi(ventana: &mut Window) {
+    use std::sync::atomic::{AtomicI32, Ordering};
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        GetClientRect, GetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, WS_EX_TOPMOST,
     };
+
+    static ULTIMA_ESCALA_X100: AtomicI32 = AtomicI32::new(0);
 
     let escala = app::screen_scale(ventana.screen_num());
     if !escala.is_finite() || escala <= 0.1 {
         return;
     }
 
-    let esperado_w = ((ventana.w() as f32) * escala).round() as i32;
-    let esperado_h = ((ventana.h() as f32) * escala).round() as i32;
+    let w = ventana.w();
+    let h = ventana.h();
+    let esperado_w = ((w as f32) * escala).round() as i32;
+    let esperado_h = ((h as f32) * escala).round() as i32;
     if esperado_w <= 0 || esperado_h <= 0 {
         return;
     }
@@ -385,19 +393,37 @@ fn sincronizar_hwnd_dpi(ventana: &mut Window) {
     }
     let fis_w = rect.right - rect.left;
     let fis_h = rect.bottom - rect.top;
-    if (fis_w - esperado_w).abs() > 2 || (fis_h - esperado_h).abs() > 2 {
-        // SAFETY: Redimensiona solo el tamaño físico del `HWND` sin cambiar posición ni foco.
-        unsafe {
-            SetWindowPos(
-                hwnd,
+
+    let escala_x100 = (escala * 100.0).round() as i32;
+    let prev_escala_x100 = ULTIMA_ESCALA_X100.swap(escala_x100, Ordering::Relaxed);
+    let cambio_escala = prev_escala_x100 != escala_x100;
+    let desfase_hwnd = (fis_w - esperado_w).abs() > 2 || (fis_h - esperado_h).abs() > 2;
+
+    if cambio_escala || desfase_hwnd {
+        // Recordar si estaba siempre encima porque `set_size` en FLTK puede limpiar `WS_EX_TOPMOST`.
+        // SAFETY: `hwnd` es el handle válido de la ventana visible.
+        let era_topmost =
+            unsafe { (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0 };
+
+        // `Fl_Double_Window::resize` solo libera `other_xid` cuando `ow < w() || oh < h()`.
+        // Incrementar temporalmente +1 px y restaurar obliga a FLTK a recrear el backbuffer
+        // al tamaño físico real del nuevo DPI.
+        ventana.set_size(w + 1, h + 1);
+        ventana.set_size(w, h);
+
+        let (z_order, z_flags) = if era_topmost {
+            (HWND_TOPMOST, SWP_NOMOVE | SWP_NOACTIVATE)
+        } else {
+            (
                 std::ptr::null_mut(),
-                0,
-                0,
-                esperado_w,
-                esperado_h,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            )
+        };
+        // SAFETY: Redimensiona el tamaño físico del `HWND` preservando `TOPMOST` sin robar foco.
+        unsafe {
+            SetWindowPos(hwnd, z_order, 0, 0, esperado_w, esperado_h, z_flags);
         }
+        ventana.redraw();
     }
 }
 
