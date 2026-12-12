@@ -1,7 +1,8 @@
 //! Sensores nativos de Windows con mínimo consumo real:
-//! - Si PawnIO está activo: frecuencia (MSR 0x198) y temperatura (MSR 0x1B1/0x19C) directas sin PDH.
-//! - Uso de CPU siempre vía `GetSystemTimes` (~1 µs, 0 asignaciones, 0 Perflib/PDH).
-//! - Solo abre PDH como respaldo de frecuencia cuando PawnIO no está disponible.
+//! - Si PawnIO está activo: frecuencia (APERF/MPERF) y temperatura (MSR 0x1B1/0x19C) directas.
+//! - Uso de CPU vía contador nativo PDH `\Processor Information(_Total)\% Processor Utility`
+//!   (el mismo contador exacto del Administrador de tareas de Windows), con respaldo en `GetSystemTimes`.
+//! - Solo añade el contador PDH de frecuencia cuando PawnIO no está disponible.
 
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -31,7 +32,9 @@ pub struct SensoresWindows {
     ghz_base: f64,
     ultimo_ghz: f64,
     query_pdh: Option<PdhHQuery>,
+    counter_util: Option<PdhHCounter>,
     counter_perf: Option<PdhHCounter>,
+    pdh_recolectado_en_tick: bool,
     prev_total: u64,
     prev_ocioso: u64,
     tiene_prev: bool,
@@ -43,18 +46,17 @@ impl SensoresWindows {
         let ghz_base = leer_frecuencia_base_mhz() / 1000.0;
         let lector_temp = LectorTemperaturaWindows::nuevo();
 
-        // Si PawnIO ya entrega GHz directamente por MSR, evitamos cargar PDH/Perflib por completo.
-        let (query_pdh, counter_perf) = if lector_temp.tiene_pawnio() {
-            (None, None)
-        } else {
-            abrir_pdh_frecuencia()
-        };
+        // Abrimos una única consulta PDH ligera para `% Processor Utility` (idéntico al
+        // Administrador de tareas) y, si PawnIO no está activo, también `% Processor Performance`.
+        let (query_pdh, counter_util, counter_perf) = abrir_pdh_cpu(!lector_temp.tiene_pawnio());
 
         let mut s = Self {
             ghz_base,
             ultimo_ghz: ghz_base,
             query_pdh,
+            counter_util,
             counter_perf,
+            pdh_recolectado_en_tick: false,
             prev_total: 0,
             prev_ocioso: 0,
             tiene_prev: false,
@@ -70,6 +72,7 @@ impl SensoresWindows {
     }
 
     pub fn leer_ghz(&mut self) -> f64 {
+        self.pdh_recolectado_en_tick = false;
         if let Some(ghz) = self.lector_temp.leer_ghz(self.ghz_base) {
             self.ultimo_ghz = ghz;
             return ghz;
@@ -80,6 +83,7 @@ impl SensoresWindows {
             unsafe {
                 let _ = PdhCollectQueryData(q);
             }
+            self.pdh_recolectado_en_tick = true;
             if let Some(rendimiento) = leer_valor_pdh(counter) {
                 let ghz = (rendimiento / 100.0) * self.ghz_base;
                 if ghz.is_finite() && ghz > 0.0 {
@@ -93,6 +97,25 @@ impl SensoresWindows {
     }
 
     pub fn leer_uso_cpu(&mut self) -> f64 {
+        let respaldo_tiempo = self.leer_porcentaje_get_system_times();
+
+        if let (Some(q), Some(counter)) = (self.query_pdh, self.counter_util) {
+            if !self.pdh_recolectado_en_tick {
+                // SAFETY: `q` es un handle PDH válido mientras viva `self`.
+                unsafe {
+                    let _ = PdhCollectQueryData(q);
+                }
+            }
+            self.pdh_recolectado_en_tick = false;
+            if let Some(utilidad) = leer_valor_pdh(counter) {
+                return utilidad.clamp(0.0, 100.0);
+            }
+        }
+
+        escalar_utilidad_cpu(respaldo_tiempo, self.ultimo_ghz, self.ghz_base)
+    }
+
+    fn leer_porcentaje_get_system_times(&mut self) -> f64 {
         let Some((total, ocioso)) = leer_tiempos_sistema() else {
             return 0.0;
         };
@@ -102,10 +125,10 @@ impl SensoresWindows {
             self.tiene_prev = true;
             return 0.0;
         }
-        let pct_tiempo = calcular_porcentaje_cpu(self.prev_total, self.prev_ocioso, total, ocioso);
+        let pct = calcular_porcentaje_cpu(self.prev_total, self.prev_ocioso, total, ocioso);
         self.prev_total = total;
         self.prev_ocioso = ocioso;
-        escalar_utilidad_cpu(pct_tiempo, self.ultimo_ghz, self.ghz_base)
+        pct
     }
 
     pub fn leer_temperatura_c(&mut self) -> Option<f64> {
@@ -166,30 +189,46 @@ impl Drop for SensoresWindows {
     }
 }
 
-fn abrir_pdh_frecuencia() -> (Option<PdhHQuery>, Option<PdhHCounter>) {
-    // SAFETY: La ruta UTF-16 termina en nulo y los handles de salida son locales válidos.
+fn abrir_pdh_cpu(
+    incluir_frecuencia: bool,
+) -> (Option<PdhHQuery>, Option<PdhHCounter>, Option<PdhHCounter>) {
+    // SAFETY: Las rutas UTF-16 terminan en nulo y los handles de salida son locales válidos.
     unsafe {
         let mut query: PdhHQuery = 0;
         if PdhOpenQueryW(null(), 0, &mut query) != 0 {
-            return (None, None);
+            return (None, None, None);
         }
 
-        let mut c_perf: PdhHCounter = 0;
-        let perf_ok = PdhAddEnglishCounterW(
+        let mut c_util: PdhHCounter = 0;
+        let util_ok = PdhAddEnglishCounterW(
             query,
-            a_utf16(r"\Processor Information(_Total)\% Processor Performance").as_ptr(),
+            a_utf16(r"\Processor Information(_Total)\% Processor Utility").as_ptr(),
             0,
-            &mut c_perf,
+            &mut c_util,
         ) == 0;
+        let counter_util = util_ok.then_some(c_util);
 
-        if !perf_ok {
+        let counter_perf = if incluir_frecuencia {
+            let mut c_perf: PdhHCounter = 0;
+            let perf_ok = PdhAddEnglishCounterW(
+                query,
+                a_utf16(r"\Processor Information(_Total)\% Processor Performance").as_ptr(),
+                0,
+                &mut c_perf,
+            ) == 0;
+            perf_ok.then_some(c_perf)
+        } else {
+            None
+        };
+
+        if counter_util.is_none() && counter_perf.is_none() {
             PdhCloseQuery(query);
-            return (None, None);
+            return (None, None, None);
         }
 
         // Primera muestra de cebado (PDH requiere 2 muestras para calcular deltas).
         let _ = PdhCollectQueryData(query);
-        (Some(query), Some(c_perf))
+        (Some(query), counter_util, counter_perf)
     }
 }
 
@@ -197,7 +236,10 @@ fn leer_valor_pdh(counter: PdhHCounter) -> Option<f64> {
     // SAFETY: `counter` proviene de una consulta PDH activa y `val` se solicita como `PDH_FMT_DOUBLE`.
     unsafe {
         let mut val: PDH_FMT_COUNTERVALUE = zeroed();
-        if PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut val) == 0 {
+        if PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut val) == 0
+            && val.CStatus <= 1
+            && val.Anonymous.doubleValue.is_finite()
+        {
             Some(val.Anonymous.doubleValue)
         } else {
             None
