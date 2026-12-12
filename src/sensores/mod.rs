@@ -62,6 +62,21 @@ pub fn calcular_porcentaje_cpu(
     pct.clamp(0.0, 100.0)
 }
 
+/// Escala el % de tiempo ocupado al equivalente de `% Processor Utility` del Administrador
+/// de tareas de Windows: `% tiempo × (frecuencia efectiva / frecuencia base)`, acotado a `[0, 100]`.
+#[cfg(any(windows, test))]
+pub fn escalar_utilidad_cpu(pct_tiempo: f64, ghz_actual: f64, ghz_base: f64) -> f64 {
+    if !pct_tiempo.is_finite()
+        || !ghz_actual.is_finite()
+        || !ghz_base.is_finite()
+        || ghz_base <= 0.0
+    {
+        return pct_tiempo.clamp(0.0, 100.0);
+    }
+    let factor = (ghz_actual / ghz_base).clamp(0.1, 10.0);
+    (pct_tiempo * factor).clamp(0.0, 100.0)
+}
+
 /// Parsea el contenido de `/proc/meminfo` (Linux) en `InfoRam`.
 /// Se expone para pruebas unitarias en cualquier plataforma.
 #[cfg(any(target_os = "linux", test))]
@@ -200,6 +215,16 @@ mod tests {
         assert_eq!(calcular_porcentaje_cpu(100, 50, 100, 50), 0.0);
         assert_eq!(calcular_porcentaje_cpu(100, 50, 200, 200), 0.0);
         assert_eq!(calcular_porcentaje_cpu(100, 50, 200, 50), 100.0);
+    }
+
+    #[test]
+    fn utilidad_cpu_escala_con_turbo_y_tope_100() {
+        // Base 1.20 GHz, turbo 3.00 GHz (2.5x): 20% tiempo => 50% utilidad
+        assert!((escalar_utilidad_cpu(20.0, 3.0, 1.2) - 50.0).abs() < 1e-6);
+        // Nunca supera 100%
+        assert_eq!(escalar_utilidad_cpu(60.0, 3.0, 1.2), 100.0);
+        // Base inválida mantiene el porcentaje original
+        assert_eq!(escalar_utilidad_cpu(25.0, 3.0, 0.0), 25.0);
     }
 
     #[test]

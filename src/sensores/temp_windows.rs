@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Performance::{
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
 use crate::sistema::{self, a_utf16};
 
@@ -41,6 +42,8 @@ type FnPawnioExecute = unsafe extern "system" fn(
 ) -> i32;
 type FnPawnioClose = unsafe extern "system" fn(isize) -> i32;
 
+const MSR_IA32_MPERF: u64 = 0xE7;
+const MSR_IA32_APERF: u64 = 0xE8;
 const MSR_IA32_PERF_STATUS: u64 = 0x198;
 const MSR_IA32_THERM_STATUS: u64 = 0x19C;
 const MSR_IA32_PACKAGE_THERM_STATUS: u64 = 0x1B1;
@@ -72,6 +75,7 @@ struct LectorPawnIoIntel {
     fn_close: FnPawnioClose,
     tj_max: f64,
     msr_temp: u64,
+    prev_aperf_mperf: Option<(u64, u64)>,
 }
 
 impl LectorPawnIoIntel {
@@ -144,7 +148,9 @@ impl LectorPawnIoIntel {
             fn_close,
             tj_max,
             msr_temp: MSR_IA32_PACKAGE_THERM_STATUS,
+            prev_aperf_mperf: None,
         };
+        lector.prev_aperf_mperf = lector.leer_aperf_mperf();
 
         if lector.leer_c().is_some() {
             return ResultadoPawnIo::Ok(lector);
@@ -165,7 +171,32 @@ impl LectorPawnIoIntel {
         decodificar_temp_msr(raw, self.tj_max)
     }
 
-    fn leer_ghz(&self) -> Option<f64> {
+    fn leer_aperf_mperf(&self) -> Option<(u64, u64)> {
+        // SAFETY: `GetCurrentThread()` devuelve el pseudo-handle válido del hilo actual;
+        // fijar temporalmente la afinidad al núcleo 0 garantiza que APERF y MPERF se midan
+        // siempre en el mismo núcleo lógico entre lecturas consecutivas.
+        unsafe {
+            let hilo = GetCurrentThread();
+            let prev_mask = SetThreadAffinityMask(hilo, 1);
+            let aperf = leer_msr_raw(self.fn_execute, self.handle, MSR_IA32_APERF);
+            let mperf = leer_msr_raw(self.fn_execute, self.handle, MSR_IA32_MPERF);
+            if prev_mask != 0 {
+                SetThreadAffinityMask(hilo, prev_mask);
+            }
+            Some((aperf?, mperf?))
+        }
+    }
+
+    fn leer_ghz(&mut self, ghz_base: f64) -> Option<f64> {
+        if let Some((aperf, mperf)) = self.leer_aperf_mperf() {
+            let anterior = self.prev_aperf_mperf.replace((aperf, mperf));
+            if let Some((pa, pm)) = anterior {
+                if let Some(ghz) = calcular_ghz_aperf_mperf(pa, pm, aperf, mperf, ghz_base) {
+                    return Some(ghz);
+                }
+            }
+        }
+        // Respaldo inmediato en el primer tick: P-state actual desde MSR_IA32_PERF_STATUS.
         // SAFETY: `self.handle` y `self.fn_execute` son válidos mientras viva `self`.
         let raw = unsafe { leer_msr_raw(self.fn_execute, self.handle, MSR_IA32_PERF_STATUS)? };
         decodificar_freq_msr(raw)
@@ -352,6 +383,27 @@ pub(crate) fn decodificar_temp_msr(raw: u64, tj_max: f64) -> Option<f64> {
     let temp = tj_max - delta;
     if (0.0..=140.0).contains(&temp) {
         Some(temp)
+    } else {
+        None
+    }
+}
+
+/// Calcula la frecuencia efectiva real (GHz) a partir del delta de `APERF` / `MPERF`.
+pub(crate) fn calcular_ghz_aperf_mperf(
+    prev_aperf: u64,
+    prev_mperf: u64,
+    actual_aperf: u64,
+    actual_mperf: u64,
+    ghz_base: f64,
+) -> Option<f64> {
+    let d_aperf = actual_aperf.wrapping_sub(prev_aperf);
+    let d_mperf = actual_mperf.wrapping_sub(prev_mperf);
+    if d_mperf == 0 {
+        return None;
+    }
+    let ghz = ghz_base * (d_aperf as f64) / (d_mperf as f64);
+    if ghz.is_finite() && (0.2..=8.0).contains(&ghz) {
+        Some(ghz)
     } else {
         None
     }
@@ -552,8 +604,8 @@ impl LectorTemperaturaWindows {
         self.pawnio.is_some()
     }
 
-    pub fn leer_ghz(&self) -> Option<f64> {
-        self.pawnio.as_ref().and_then(LectorPawnIoIntel::leer_ghz)
+    pub fn leer_ghz(&mut self, ghz_base: f64) -> Option<f64> {
+        self.pawnio.as_mut().and_then(|p| p.leer_ghz(ghz_base))
     }
 
     pub fn leer_c(&mut self) -> Option<f64> {
@@ -611,6 +663,14 @@ mod tests {
 
         assert_eq!(kelvin_a_celsius(0.0, false), None);
         assert_eq!(kelvin_a_celsius(f64::NAN, true), None);
+    }
+
+    #[test]
+    fn calcula_ghz_desde_aperf_mperf() {
+        // Base 1.20 GHz, ratio APERF/MPERF = 2.5 => 3.00 GHz
+        let ghz = calcular_ghz_aperf_mperf(1000, 1000, 3500, 2000, 1.20).unwrap();
+        assert!((ghz - 3.0).abs() < 1e-6);
+        assert_eq!(calcular_ghz_aperf_mperf(100, 200, 100, 200, 1.20), None);
     }
 
     #[test]

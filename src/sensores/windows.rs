@@ -22,13 +22,14 @@ use crate::config::{BYTES_POR_GB, FRECUENCIA_BASE_POR_DEFECTO_MHZ};
 use crate::sistema::a_utf16;
 
 use super::temp_windows::LectorTemperaturaWindows;
-use super::{calcular_porcentaje_cpu, InfoBateria, InfoRam};
+use super::{calcular_porcentaje_cpu, escalar_utilidad_cpu, InfoBateria, InfoRam};
 
 type PdhHQuery = isize;
 type PdhHCounter = isize;
 
 pub struct SensoresWindows {
     ghz_base: f64,
+    ultimo_ghz: f64,
     query_pdh: Option<PdhHQuery>,
     counter_perf: Option<PdhHCounter>,
     prev_total: u64,
@@ -51,6 +52,7 @@ impl SensoresWindows {
 
         let mut s = Self {
             ghz_base,
+            ultimo_ghz: ghz_base,
             query_pdh,
             counter_perf,
             prev_total: 0,
@@ -68,7 +70,8 @@ impl SensoresWindows {
     }
 
     pub fn leer_ghz(&mut self) -> f64 {
-        if let Some(ghz) = self.lector_temp.leer_ghz() {
+        if let Some(ghz) = self.lector_temp.leer_ghz(self.ghz_base) {
+            self.ultimo_ghz = ghz;
             return ghz;
         }
 
@@ -80,10 +83,12 @@ impl SensoresWindows {
             if let Some(rendimiento) = leer_valor_pdh(counter) {
                 let ghz = (rendimiento / 100.0) * self.ghz_base;
                 if ghz.is_finite() && ghz > 0.0 {
+                    self.ultimo_ghz = ghz;
                     return ghz;
                 }
             }
         }
+        self.ultimo_ghz = self.ghz_base;
         self.ghz_base
     }
 
@@ -97,10 +102,10 @@ impl SensoresWindows {
             self.tiene_prev = true;
             return 0.0;
         }
-        let pct = calcular_porcentaje_cpu(self.prev_total, self.prev_ocioso, total, ocioso);
+        let pct_tiempo = calcular_porcentaje_cpu(self.prev_total, self.prev_ocioso, total, ocioso);
         self.prev_total = total;
         self.prev_ocioso = ocioso;
-        pct
+        escalar_utilidad_cpu(pct_tiempo, self.ultimo_ghz, self.ghz_base)
     }
 
     pub fn leer_temperatura_c(&mut self) -> Option<f64> {

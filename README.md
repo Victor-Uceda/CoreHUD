@@ -14,7 +14,7 @@ Widget flotante minimalista y multiplataforma (**Windows** y **Linux**) escrito 
 ## Características
 
 - **Métricas en tiempo real:** frecuencia de CPU (**GHz**) con historial gráfico de 60 segundos, uso de **CPU (%)**, **temperatura (°C)**, **RAM** (% y GB) y **batería** (% y estado de carga).
-- **Interfaz ultra-minimalista (`276 × 128 px`):** superficie oscura neutra sin barra del sistema operativo, redimensionable, maximizable, arrastrable desde cualquier zona y con controles discretos (`─ □ ×`) en la esquina superior derecha.
+- **Interfaz minimalista (`316 × 240 px`):** superficie oscura neutra sin barra del sistema operativo, redimensionable, maximizable, arrastrable desde cualquier zona y con controles discretos (`─ □ ×`) en la esquina superior derecha.
 - **Mínimo consumo real:**
   - **0% GPU:** renderizado 100% por software ligero mediante FLTK (sin WebView, sin Electron, sin compositor GPU).
   - **0 polling en reposo:** bucle guiado por eventos (`fltk::app::awake()`) para la bandeja del sistema.
@@ -29,8 +29,8 @@ Widget flotante minimalista y multiplataforma (**Windows** y **Linux**) escrito 
 
 | Métrica | Windows | Linux |
 |---|---|---|
-| **Frecuencia (GHz)** | `MSR_IA32_PERF_STATUS` (`0x198`) vía PawnIO (~5 µs, sin PDH). Respaldo PDH `% Processor Performance`. | `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq` (respaldo `/proc/cpuinfo`). |
-| **Uso de CPU (%)** | `GetSystemTimes` directo del kernel (~1 µs). | `/proc/stat` (delta acumulado). |
+| **Frecuencia (GHz)** | Delta hardware `MSR_IA32_APERF` / `MPERF` (`0xE8`/`0xE7`) vía PawnIO (~8 µs, sin PDH). Respaldo `0x198` y PDH. | `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq` (respaldo `/proc/cpuinfo`). |
+| **Uso de CPU (%)** | `GetSystemTimes` escalado por relación de frecuencia efectiva/base (equivalente a `% Processor Utility` del Administrador de tareas, sin PDH). | `/proc/stat` (delta acumulado). |
 | **Temperatura (°C)** | `MSR_IA32_PACKAGE_THERM_STATUS` (`0x1B1`) / `0x19C` vía PawnIO + `IntelMSR.bin` embebido. Respaldo PDH `Thermal Zone Information` (`PdhGetFormattedCounterArrayW`). | `/sys/class/hwmon` (`coretemp`, `k10temp`, `zenpower`, `cpu_thermal`, `acpitz`; respaldo `/sys/class/thermal`). |
 | **RAM** | `GlobalMemoryStatusEx`. | `/proc/meminfo` (`MemTotal` / `MemAvailable`). |
 | **Batería** | `GetSystemPowerStatus`. | `/sys/class/power_supply/*` (`type=Battery`). |
@@ -137,7 +137,7 @@ autoarranque_inicializado=true
 
 - Reescritura completa de C#/.NET a **Rust** con soporte nativo para **Windows y Linux**.
 - Lectura real de **temperatura de CPU (°C)** en Linux (`/sys/class/hwmon`) y Windows (PawnIO + `IntelMSR.bin` embebido + respaldo PDH con `PdhGetFormattedCounterArrayW`).
-- Rediseño a **HUD flotante minimalista** (`276 × 128 px`) sin barra del sistema ni tarjetas recargadas.
+- Rediseño a **HUD flotante minimalista** (`316 × 240 px`) sin barra del sistema ni tarjetas recargadas.
 - Reducción drástica de consumo: eliminación de PDH cuando PawnIO está activo, eliminación del polling de 250 ms y actualización de tooltip solo al estar oculta.
 - Persistencia de configuración en `config.ini` y flujo automático de elevación + tarea programada en Windows.
 

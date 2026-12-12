@@ -21,13 +21,14 @@ pub const LONGITUD_MAXIMA_TOOLTIP: usize = 63;
 /// Historial de 60 puntos (~60 segundos de gráfica).
 pub const CAPACIDAD_HISTORIAL: usize = 60;
 
-/// Tamaño inicial ultra-compacto y límites al redimensionar.
-pub const ANCHO_INICIAL: i32 = 276;
-pub const ALTO_INICIAL: i32 = 128;
-pub const ANCHO_MINIMO: i32 = 236;
-pub const ALTO_MINIMO: i32 = 112;
-pub const ALTO_BARRA_TITULO: i32 = 22;
-pub const ANCHO_BOTON_BARRA: i32 = 24;
+/// Tamaño inicial compacto y límites al redimensionar.
+pub const ANCHO_INICIAL: i32 = 316;
+pub const ALTO_INICIAL: i32 = 240;
+pub const ANCHO_MINIMO: i32 = 276;
+pub const ALTO_MINIMO: i32 = 206;
+pub const ANCHO_UMBRAL_COMPACTO: i32 = 520;
+pub const ALTO_BARRA_TITULO: i32 = 24;
+pub const ANCHO_BOTON_BARRA: i32 = 26;
 pub const MARGEN: i32 = 14;
 pub const ANCHO_GRIP_REDIMENSION: i32 = 12;
 
@@ -47,13 +48,16 @@ pub const FRECUENCIA_BASE_POR_DEFECTO_MHZ: f64 = 2600.0;
 pub const COLOR_FONDO: u32 = 0x111111;
 pub const COLOR_BORDE_VENTANA: u32 = 0x222222;
 pub const COLOR_SEPARADOR: u32 = 0x1E1E1E;
+pub const COLOR_FONDO_GRAFICA: u32 = 0x0C0C0C;
+pub const COLOR_BORDE_GRAFICA: u32 = 0x1F1F1F;
+pub const COLOR_GUIA_GRAFICA: u32 = 0x171717;
 pub const COLOR_CONTROL_DISCRETO: u32 = 0x4A4A4A;
 pub const COLOR_GRIP_REDIMENSION: u32 = 0x383838;
 pub const COLOR_HOVER_BOTON: u32 = 0x222222;
 pub const COLOR_HOVER_CERRAR: u32 = 0xC42B1C;
 pub const COLOR_TEXTO: u32 = 0xF2F2F2;
-pub const COLOR_TEXTO_SECUNDARIO: u32 = 0xCCCCCC;
-pub const COLOR_TEXTO_SUAVE: u32 = 0x666666;
+pub const COLOR_TEXTO_SECUNDARIO: u32 = 0xC8C8C8;
+pub const COLOR_TEXTO_SUAVE: u32 = 0x6B6B6B;
 pub const COLOR_ACENTO: u32 = 0x3898EC;
 pub const COLOR_VERDE: u32 = 0x3FB950;
 pub const COLOR_ROJO: u32 = 0xE5534B;

@@ -118,8 +118,8 @@ impl EstadoUi {
                 if self.ultima_temp_int != Some(temp_int) {
                     v.temp_c = temp_c;
                     v.temp_txt = match temp_int {
-                        Some(t) => format!("{t}°C"),
-                        None => "--°C".to_string(),
+                        Some(t) => format!("{t} °C"),
+                        None => "-- °C".to_string(),
                     };
                     self.ultima_temp_int = Some(temp_int);
                 }
@@ -134,7 +134,7 @@ impl EstadoUi {
                     v.ram = ram;
                     if ram.tiene_datos {
                         v.ram_pct_txt = format!("{:.0}%", ram.porcentaje);
-                        v.ram_detalle_txt = format!("{:.1}/{:.0}G", ram.usada_gb, ram.total_gb);
+                        v.ram_detalle_txt = format!("{:.1} / {:.1} GB", ram.usada_gb, ram.total_gb);
                     } else {
                         v.ram_pct_txt = "--".to_string();
                         v.ram_detalle_txt.clear();

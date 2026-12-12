@@ -1,23 +1,24 @@
-//! HUD flotante ultra-minimalista:
-//! - Sin barra de título ni tarjetas ni rejillas: solo los datos esenciales y un sparkline limpio.
-//! - Controles discretos (`─ □ ×`) en la esquina superior derecha que se iluminan al pasar el ratón.
-//! - Mínimo repintado GDI (0 polígonos complejos, ~1/3 del área de una ventana tradicional).
+//! Renderizado minimalista con distribución tabular limpia:
+//! - Sin barra de título recargada: controles discretos (`─ □ ×`) en la esquina superior derecha.
+//! - Encabezado con frecuencia (`GHz`) a la izquierda y carga (`CPU %`) a la derecha sobre la misma base.
+//! - Gráfica limpia en el centro y métricas inferiores ordenadas (`TEMP | RAM` + pie `BATERÍA`).
 
 use fltk::draw;
-use fltk::enums::{Color, Font};
+use fltk::enums::{Align, Color, Font};
 
 use crate::config::{
-    ALTO_BARRA_TITULO, ANCHO_BOTON_BARRA, ANCHO_GRIP_REDIMENSION, COLOR_BORDE_VENTANA,
-    COLOR_CONTROL_DISCRETO, COLOR_FONDO, COLOR_GRIP_REDIMENSION, COLOR_HOVER_BOTON,
-    COLOR_HOVER_CERRAR, COLOR_ROJO, COLOR_SEPARADOR, COLOR_TEXTO, COLOR_TEXTO_SECUNDARIO,
-    COLOR_TEXTO_SUAVE, COLOR_VERDE, MARGEN, UMBRAL_BATERIA_BAJA, UMBRAL_CPU_ALTO, UMBRAL_RAM_ALTA,
-    UMBRAL_TEMP_ALTA,
+    ALTO_BARRA_TITULO, ANCHO_BOTON_BARRA, ANCHO_GRIP_REDIMENSION, ANCHO_UMBRAL_COMPACTO,
+    COLOR_BORDE_VENTANA, COLOR_CONTROL_DISCRETO, COLOR_FONDO, COLOR_GRIP_REDIMENSION,
+    COLOR_HOVER_BOTON, COLOR_HOVER_CERRAR, COLOR_ROJO, COLOR_SEPARADOR, COLOR_TEXTO,
+    COLOR_TEXTO_SECUNDARIO, COLOR_TEXTO_SUAVE, COLOR_VERDE, MARGEN, UMBRAL_BATERIA_BAJA,
+    UMBRAL_CPU_ALTO, UMBRAL_RAM_ALTA, UMBRAL_TEMP_ALTA,
 };
 use crate::sensores::{InfoBateria, InfoRam};
 
 use super::grafica::BufferHistorial;
 
-const ALTO_PIE: i32 = 26;
+const ALTO_CELDA_METRICA: i32 = 42;
+const ALTO_PIE_BATERIA: i32 = 28;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BotonBarra {
@@ -52,7 +53,7 @@ impl VistaDatos {
             uso_pct: 0.0,
             uso_txt: "--%".to_string(),
             temp_c: None,
-            temp_txt: "--°C".to_string(),
+            temp_txt: "-- °C".to_string(),
             temp_detalle_txt,
             ram: InfoRam::sin_datos(),
             ram_pct_txt: "--".to_string(),
@@ -65,6 +66,17 @@ impl VistaDatos {
             hover_boton: BotonBarra::Ninguno,
         }
     }
+}
+
+struct CeldaMetrica<'a> {
+    x: i32,
+    y: i32,
+    w: i32,
+    etiqueta: &'a str,
+    valor: &'a str,
+    detalle: &'a str,
+    color_valor: u32,
+    color_detalle: u32,
 }
 
 pub fn detectar_boton_barra(mx: i32, my: i32, w: i32) -> BotonBarra {
@@ -90,7 +102,7 @@ pub fn esta_en_esquina_redimension(mx: i32, my: i32, w: i32, h: i32, maximizada:
 }
 
 pub fn dibujar_todo(w: i32, h: i32, v: &VistaDatos) {
-    // 1) Superficie plana neutra y borde exterior de 1 px
+    // 1) Fondo neutro plano y borde exterior de 1 px
     draw::draw_rect_fill(0, 0, w, h, Color::from_hex(COLOR_FONDO));
     draw::set_draw_color(Color::from_hex(COLOR_BORDE_VENTANA));
     draw::draw_rect(0, 0, w, h);
@@ -98,77 +110,174 @@ pub fn dibujar_todo(w: i32, h: i32, v: &VistaDatos) {
     // 2) Controles discretos en esquina superior derecha (sin barra de título)
     dibujar_controles_ventana(w, v);
 
-    let grande = w >= 460 && h >= 220;
+    let ancho_util = w - MARGEN * 2;
+    let compacto = w < ANCHO_UMBRAL_COMPACTO;
 
-    // 3) Línea principal: GHz a la izquierda, % CPU · °C a la derecha sobre la misma línea base
-    let tam_ghz = if grande { 36 } else { 24 };
-    let tam_sec = if grande { 22 } else { 14 };
-    let base_hero = if grande { 56 } else { 42 };
+    // 3) Encabezado principal: GHz a la izquierda y CPU % a la derecha sobre la misma línea base
+    let base_hero = if compacto { 48 } else { 56 };
+    let tam_ghz = if compacto { 26 } else { 34 };
 
     draw::set_font(Font::HelveticaBold, tam_ghz);
     draw::set_draw_color(Color::from_hex(COLOR_TEXTO));
     draw::draw_text(&v.ghz_txt, MARGEN, base_hero);
     let ancho_ghz = draw::width(&v.ghz_txt).ceil() as i32;
 
-    draw::set_font(Font::Helvetica, if grande { 13 } else { 10 });
+    draw::set_font(Font::Helvetica, if compacto { 11 } else { 13 });
     draw::set_draw_color(Color::from_hex(COLOR_TEXTO_SUAVE));
     draw::draw_text("GHz", MARGEN + ancho_ghz + 4, base_hero);
 
-    // Derecha: "<uso%> · <temp°C>"
+    let color_uso = if v.uso_pct >= UMBRAL_CPU_ALTO {
+        COLOR_ROJO
+    } else {
+        COLOR_TEXTO
+    };
+    draw::set_font(Font::HelveticaBold, if compacto { 19 } else { 24 });
+    let ancho_uso = draw::width(&v.uso_txt).ceil() as i32;
+    let x_uso = w - MARGEN - ancho_uso;
+    draw::set_draw_color(Color::from_hex(color_uso));
+    draw::draw_text(&v.uso_txt, x_uso, base_hero);
+
+    draw::set_font(Font::Helvetica, 10);
+    draw::set_draw_color(Color::from_hex(COLOR_TEXTO_SUAVE));
+    let ancho_lbl_cpu = draw::width("CPU").ceil() as i32;
+    draw::draw_text("CPU", x_uso - ancho_lbl_cpu - 5, base_hero);
+
+    // 4) Gráfica flexible en el centro
+    let alto_bloque_metricas = if compacto {
+        ALTO_CELDA_METRICA + 1 + ALTO_PIE_BATERIA
+    } else {
+        ALTO_CELDA_METRICA + 6
+    };
+    let y_metricas = h - alto_bloque_metricas;
+    let y_grafica = base_hero + 10;
+    let alto_grafica = (y_metricas - y_grafica - 8).max(38);
+
+    v.historial
+        .dibujar(MARGEN, y_grafica, ancho_util, alto_grafica);
+
+    // 5) Banda de métricas inferiores ordenadas con separadores finos de 1 px
+    draw::set_draw_color(Color::from_hex(COLOR_SEPARADOR));
+    draw::draw_line(1, y_metricas, w - 2, y_metricas);
+
     let color_temp = match v.temp_c {
         Some(t) if t >= UMBRAL_TEMP_ALTA => COLOR_ROJO,
-        Some(_) => COLOR_TEXTO_SECUNDARIO,
+        Some(_) => COLOR_TEXTO,
         None => COLOR_TEXTO_SUAVE,
     };
-    let color_uso = if v.uso_pct >= UMBRAL_CPU_ALTO {
+    let detalle_temp = if v.temp_c.is_some() {
+        ""
+    } else {
+        v.temp_detalle_txt
+    };
+
+    let color_ram = if v.ram.tiene_datos && v.ram.porcentaje >= UMBRAL_RAM_ALTA {
+        COLOR_ROJO
+    } else {
+        COLOR_TEXTO
+    };
+
+    let color_bat = if !v.bateria.tiene_bateria {
+        COLOR_TEXTO_SUAVE
+    } else if v.bateria.porcentaje <= UMBRAL_BATERIA_BAJA && !v.bateria.esta_cargando {
         COLOR_ROJO
     } else {
         COLOR_TEXTO_SECUNDARIO
     };
+    let color_bat_det = if v.bateria.tiene_bateria && v.bateria.esta_cargando {
+        COLOR_VERDE
+    } else {
+        COLOR_TEXTO_SUAVE
+    };
 
-    let mut x_der = w - MARGEN;
-    draw::set_font(Font::HelveticaBold, tam_sec);
-    let ancho_temp = draw::width(&v.temp_txt).ceil() as i32;
-    x_der -= ancho_temp;
-    draw::set_draw_color(Color::from_hex(color_temp));
-    draw::draw_text(&v.temp_txt, x_der, base_hero);
+    if compacto {
+        let mitad = w / 2;
+        dibujar_celda_metrica(&CeldaMetrica {
+            x: MARGEN,
+            y: y_metricas,
+            w: mitad - MARGEN - 8,
+            etiqueta: "TEMP",
+            valor: &v.temp_txt,
+            detalle: detalle_temp,
+            color_valor: color_temp,
+            color_detalle: COLOR_TEXTO_SUAVE,
+        });
 
-    draw::set_font(Font::Helvetica, tam_sec);
-    let ancho_sep = draw::width("·").ceil() as i32;
-    x_der -= ancho_sep + 6;
-    draw::set_draw_color(Color::from_hex(COLOR_CONTROL_DISCRETO));
-    draw::draw_text("·", x_der, base_hero);
+        draw::set_draw_color(Color::from_hex(COLOR_SEPARADOR));
+        draw::draw_line(
+            mitad,
+            y_metricas + 8,
+            mitad,
+            y_metricas + ALTO_CELDA_METRICA - 8,
+        );
 
-    draw::set_font(Font::HelveticaBold, tam_sec);
-    let ancho_uso = draw::width(&v.uso_txt).ceil() as i32;
-    x_der -= ancho_uso + 6;
-    draw::set_draw_color(Color::from_hex(color_uso));
-    draw::draw_text(&v.uso_txt, x_der, base_hero);
+        dibujar_celda_metrica(&CeldaMetrica {
+            x: mitad + 10,
+            y: y_metricas,
+            w: w - mitad - 10 - MARGEN,
+            etiqueta: "RAM",
+            valor: &v.ram_pct_txt,
+            detalle: &v.ram_detalle_txt,
+            color_valor: color_ram,
+            color_detalle: COLOR_TEXTO_SUAVE,
+        });
 
-    // Si no hay temperatura, mostrar el motivo discreto justo debajo a la derecha
-    if v.temp_c.is_none() && !v.temp_detalle_txt.is_empty() {
-        draw::set_font(Font::Helvetica, 9);
-        let ancho_hint = draw::width(v.temp_detalle_txt).ceil() as i32;
-        draw::set_draw_color(Color::from_hex(COLOR_TEXTO_SUAVE));
-        draw::draw_text(v.temp_detalle_txt, w - MARGEN - ancho_hint, base_hero + 12);
+        let y_bat = y_metricas + ALTO_CELDA_METRICA;
+        draw::set_draw_color(Color::from_hex(COLOR_SEPARADOR));
+        draw::draw_line(1, y_bat, w - 2, y_bat);
+        dibujar_pie_bateria(
+            w,
+            y_bat + 1,
+            ALTO_PIE_BATERIA - 1,
+            v,
+            color_bat,
+            color_bat_det,
+        );
+    } else {
+        let col_w = (w - MARGEN * 2) / 3;
+        let x1 = MARGEN;
+        let x2 = MARGEN + col_w;
+        let x3 = MARGEN + col_w * 2;
+        let y_fila = y_metricas + 3;
+
+        dibujar_celda_metrica(&CeldaMetrica {
+            x: x1,
+            y: y_fila,
+            w: col_w - 14,
+            etiqueta: "TEMP",
+            valor: &v.temp_txt,
+            detalle: detalle_temp,
+            color_valor: color_temp,
+            color_detalle: COLOR_TEXTO_SUAVE,
+        });
+
+        draw::set_draw_color(Color::from_hex(COLOR_SEPARADOR));
+        draw::draw_line(x2 - 8, y_fila + 8, x2 - 8, y_fila + ALTO_CELDA_METRICA - 8);
+
+        dibujar_celda_metrica(&CeldaMetrica {
+            x: x2 + 4,
+            y: y_fila,
+            w: col_w - 18,
+            etiqueta: "RAM",
+            valor: &v.ram_pct_txt,
+            detalle: &v.ram_detalle_txt,
+            color_valor: color_ram,
+            color_detalle: COLOR_TEXTO_SUAVE,
+        });
+
+        draw::set_draw_color(Color::from_hex(COLOR_SEPARADOR));
+        draw::draw_line(x3 - 8, y_fila + 8, x3 - 8, y_fila + ALTO_CELDA_METRICA - 8);
+
+        dibujar_celda_metrica(&CeldaMetrica {
+            x: x3 + 4,
+            y: y_fila,
+            w: w - (x3 + 4) - MARGEN,
+            etiqueta: "BATERÍA",
+            valor: &v.bat_pct_txt,
+            detalle: &v.bat_detalle_txt,
+            color_valor: color_bat,
+            color_detalle: color_bat_det,
+        });
     }
-
-    // 4) Sparkline sin marco en el espacio central
-    let y_pie = h - ALTO_PIE;
-    let y_graf = base_hero
-        + if v.temp_c.is_none() && !v.temp_detalle_txt.is_empty() {
-            16
-        } else {
-            10
-        };
-    let h_graf = (y_pie - y_graf - 6).max(12);
-    v.historial
-        .dibujar(MARGEN, y_graf, w - MARGEN * 2, h_graf, grande);
-
-    // 5) Único separador fino y pie de estado en una sola línea (RAM | Batería)
-    draw::set_draw_color(Color::from_hex(COLOR_SEPARADOR));
-    draw::draw_line(MARGEN, y_pie, w - MARGEN, y_pie);
-    dibujar_pie(w, y_pie, ALTO_PIE, v);
 
     // 6) Grip sutil de redimensionado
     if !v.maximizada {
@@ -261,59 +370,51 @@ fn dibujar_controles_ventana(w: i32, v: &VistaDatos) {
     draw::set_line_style(draw::LineStyle::Solid, 0);
 }
 
-fn dibujar_pie(w: i32, y: i32, h: i32, v: &VistaDatos) {
+fn dibujar_celda_metrica(c: &CeldaMetrica<'_>) {
+    draw::set_font(Font::Helvetica, 9);
+    draw::set_draw_color(Color::from_hex(COLOR_TEXTO_SUAVE));
+    draw::draw_text2(
+        c.etiqueta,
+        c.x,
+        c.y + 4,
+        c.w,
+        12,
+        Align::Left | Align::Inside,
+    );
+
+    let base_y = c.y + ALTO_CELDA_METRICA - 8;
+    draw::set_font(Font::HelveticaBold, 15);
+    draw::set_draw_color(Color::from_hex(c.color_valor));
+    draw::draw_text(c.valor, c.x, base_y);
+
+    if !c.detalle.is_empty() {
+        draw::set_font(Font::Helvetica, 10);
+        let ancho_det = draw::width(c.detalle).ceil() as i32;
+        draw::set_draw_color(Color::from_hex(c.color_detalle));
+        draw::draw_text(c.detalle, c.x + c.w - ancho_det, base_y);
+    }
+}
+
+fn dibujar_pie_bateria(w: i32, y: i32, h: i32, v: &VistaDatos, color_pct: u32, color_det: u32) {
     let base_y = y + (h + 8) / 2;
 
-    // Izquierda: "RAM <pct> <gb>"
-    let mut x = MARGEN;
-    draw::set_font(Font::Helvetica, 10);
+    draw::set_font(Font::Helvetica, 9);
     draw::set_draw_color(Color::from_hex(COLOR_TEXTO_SUAVE));
-    draw::draw_text("RAM", x, base_y);
-    x += draw::width("RAM").ceil() as i32 + 5;
+    draw::draw_text("BATERÍA", MARGEN, base_y);
 
-    let color_ram = if v.ram.tiene_datos && v.ram.porcentaje >= UMBRAL_RAM_ALTA {
-        COLOR_ROJO
-    } else {
-        COLOR_TEXTO_SECUNDARIO
-    };
-    draw::set_font(Font::HelveticaBold, 11);
-    draw::set_draw_color(Color::from_hex(color_ram));
-    draw::draw_text(&v.ram_pct_txt, x, base_y);
-    x += draw::width(&v.ram_pct_txt).ceil() as i32 + 6;
-
-    if w >= 260 && !v.ram_detalle_txt.is_empty() {
-        draw::set_font(Font::Helvetica, 10);
-        draw::set_draw_color(Color::from_hex(COLOR_TEXTO_SUAVE));
-        draw::draw_text(&v.ram_detalle_txt, x, base_y);
-    }
-
-    // Derecha: "<bat%> <estado>"
-    let color_bat = if !v.bateria.tiene_bateria {
-        COLOR_TEXTO_SUAVE
-    } else if v.bateria.porcentaje <= UMBRAL_BATERIA_BAJA && !v.bateria.esta_cargando {
-        COLOR_ROJO
-    } else {
-        COLOR_TEXTO_SECUNDARIO
-    };
-    let color_det = if v.bateria.tiene_bateria && v.bateria.esta_cargando {
-        COLOR_VERDE
-    } else {
-        COLOR_TEXTO_SUAVE
-    };
-
-    let mut x_der = w - MARGEN - 4;
+    let mut x_der = w - MARGEN - 6;
     if !v.bat_detalle_txt.is_empty() {
         draw::set_font(Font::Helvetica, 10);
         let ancho_det = draw::width(&v.bat_detalle_txt).ceil() as i32;
         x_der -= ancho_det;
         draw::set_draw_color(Color::from_hex(color_det));
         draw::draw_text(&v.bat_detalle_txt, x_der, base_y);
-        x_der -= 5;
+        x_der -= 6;
     }
 
     draw::set_font(Font::HelveticaBold, 11);
     let ancho_pct = draw::width(&v.bat_pct_txt).ceil() as i32;
     x_der -= ancho_pct;
-    draw::set_draw_color(Color::from_hex(color_bat));
+    draw::set_draw_color(Color::from_hex(color_pct));
     draw::draw_text(&v.bat_pct_txt, x_der, base_y);
 }
